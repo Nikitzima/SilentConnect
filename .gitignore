@@ -1,0 +1,76 @@
+# ==== Секреты и окружения ====
+*.env
+*.env.*
+!.env.example
+!*.env.example
+
+# ==== Ключи, токены, сертификаты ====
+*.key
+*.pem
+*.crt
+*.p12
+*_token*
+*_secret*
+gdrive_token.txt
+
+# ==== Данные клиентов и бэкапы ====
+*.db
+*.db*
+*.save
+*.bak
+*.old
+*.out
+*.log
+*.log.*
+logs/
+*.tar.gz
+*.zip
+*.7z
+*.exe
+*.dll
+outage_metrics.json
+*.bad_ips.json
+.fi_bad_ips.json
+screenshots/
+.pytest_cache/
+.agents/
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.db-wal
+*.db-shm
+backups/
+бэкапы_баз_данных/
+
+# ==== Рабочие и личные папки (не для публикации) ====
+binaries/
+scratch/
+архив_экспериментов/
+chat_archives/
+история_переписок_ии/
+планы_и_переписка_с_cline_по_проекту/
+happ_логи_и_настройки/
+конфиги_клиентов_архив/
+разное_не_проверено/
+скрипты_обслуживания/
+
+# ==== Клиентские конфиги (могут содержать ключи/UUID) ====
+multi-configs.json
+v2rayN_configs/
+
+# ==== Python ====
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ruff_cache/
+
+# ==== ОС / IDE ====
+Thumbs.db
+.DS_Store
+
+# ==== Android large native binaries / local Gradle state ====
+android-app/app/src/main/jniLibs/**/*.so
+android-app/app/build/
+android-app/.gradle/
+android-app/build/

@@ -1,0 +1,48 @@
+name: SilentConnect Open-Core CI & Security Gate
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    name: Lint, Security Scan & Unit Tests (Py 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & Ruff
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff cryptography qrcode pillow pytest pyyaml
+
+      - name: Static analysis for undefined names & syntax errors (Ruff E9/F63/F7/F82)
+        run: |
+          ruff check --no-cache --select E9,F63,F7,F82 vpn-shop scripts tests
+
+      - name: Run Pre-Commit Secret & Quality Gate
+        run: |
+          python scripts/git_pre_commit.py --full-repo
+
+      - name: Run Strict Security Audit Scanner
+        run: |
+          python scripts/security_audit_scanner.py --target-dir . --strict
+
+      - name: Run Open-Core Test Suite (tests/)
+        env:
+          PYTHONPATH: "vpn-shop:."
+        run: |
+          python -m pytest -v tests/
