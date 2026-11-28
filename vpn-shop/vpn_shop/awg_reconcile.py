@@ -48,9 +48,30 @@ def ensure_torrent_block(server_code: str = "nl") -> None:
         log(f"[{server_code.upper()}] warn: could not set torrent block: {exc}")
 
 
+AUTO_READD_REASONS = frozenset({"subscription expired", "quota exhausted"})
+
+
 def main() -> None:
     awg_manager.ensure_table()
-    for srv in awg_manager.SERVERS.keys():
+
+    # Deduplicate server aliases pointing to the same (mode, host, container) — e.g. 'pl' -> 'de'
+    unique_servers: list[str] = []
+    seen_targets: dict[tuple[str, str, str], str] = {}
+    server_canonical: dict[str, str] = {}
+    for srv_code, cfg in awg_manager.SERVERS.items():
+        target_key = (
+            str(cfg.get("mode") or cfg.get("exec_mode") or "local"),
+            str(cfg.get("host") or cfg.get("ssh_host") or ""),
+            str(cfg.get("container") or ""),
+        )
+        if target_key in seen_targets:
+            server_canonical[srv_code] = seen_targets[target_key]
+        else:
+            seen_targets[target_key] = srv_code
+            server_canonical[srv_code] = srv_code
+            unique_servers.append(srv_code)
+
+    for srv in unique_servers:
         ensure_torrent_block(srv)
 
     xui = XuiDatabase(XUI_DB)
@@ -58,7 +79,7 @@ def main() -> None:
     now_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     transfers: dict[str, dict[str, tuple[int, int]]] = {}
-    for srv in awg_manager.SERVERS.keys():
+    for srv in unique_servers:
         try:
             transfers[srv] = awg_manager.peer_transfer(srv)
         except Exception as exc:
@@ -74,20 +95,40 @@ def main() -> None:
 
         client = xui.find_client_by_sub_id(sub_id)
         if not client:
-            log(f"[{server_code.upper()}] {sub_id}: клиент исчез из панели - пропуск")
+            if peer["active"]:
+                try:
+                    awg_manager.remove_peer(sub_id, "client missing", server_code=server_code)
+                    log(f"[{server_code.upper()}] {sub_id}: пир удалён (клиент исчез из панели)")
+                    actions += 1
+                except Exception as exc:
+                    log(f"[{server_code.upper()}] error removing missing peer {sub_id}: {exc}")
             continue
 
-        email = str((client.get("client") or {}).get("email") or "")
+        client_obj = client.get("client") or {}
+        if not client_obj.get("enable", True):
+            if peer["active"]:
+                try:
+                    awg_manager.remove_peer(sub_id, "client disabled", server_code=server_code)
+                    log(f"[{server_code.upper()}] {sub_id}: пир удалён (клиент отключён в панели)")
+                    actions += 1
+                except Exception as exc:
+                    log(f"[{server_code.upper()}] error removing disabled peer {sub_id}: {exc}")
+            continue
+
+        email = str(client_obj.get("email") or "")
         traffic = xui.get_client_traffic(email) if email else None
         expiry_ms = int((traffic or {}).get("expiry_time") or 0)
         expired = 0 < expiry_ms < now_ms
 
-        srv_transfer = transfers.get(server_code, {})
-        rx, tx = srv_transfer.get(pub, (peer["last_rx"], peer["last_tx"]))
-        d_rx = max(rx - peer["last_rx"], 0)
-        d_tx = max(tx - peer["last_tx"], 0)
+        canonical_srv = server_canonical.get(server_code, server_code)
+        srv_transfer = transfers.get(canonical_srv, {})
+        last_rx = int(peer.get("last_rx") or 0)
+        last_tx = int(peer.get("last_tx") or 0)
+        rx, tx = srv_transfer.get(pub, (last_rx, last_tx))
+        d_rx = rx if rx < last_rx else rx - last_rx
+        d_tx = tx if tx < last_tx else tx - last_tx
         used = peer["bytes_used"] + d_rx + d_tx
-        if rx != peer["last_rx"] or tx != peer["last_tx"]:
+        if rx != last_rx or tx != last_tx:
             awg_manager.set_counters(sub_id, rx, tx, server_code=server_code)
 
         period_start = peer["period_start"]
@@ -120,9 +161,14 @@ def main() -> None:
                 continue
 
             if not peer["active"]:
-                awg_manager.readd_peer(sub_id, server_code=server_code)
-                log(f"[{server_code.upper()}] {sub_id}: пир возвращён (подписка активна)")
-                actions += 1
+                inactive_reason = str(peer.get("inactive_reason") or "").strip().lower()
+                if inactive_reason in AUTO_READD_REASONS:
+                    awg_manager.readd_peer(sub_id, server_code=server_code)
+                    log(f"[{server_code.upper()}] {sub_id}: пир возвращён (подписка активна)")
+                    actions += 1
+                else:
+                    log(f"[{server_code.upper()}] {sub_id}: пропуск авто-возврата (reason={inactive_reason!r})")
+                    continue
 
             if period_over:
                 awg_manager.set_period(sub_id, now_s, server_code=server_code)

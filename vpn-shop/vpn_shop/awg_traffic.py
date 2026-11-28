@@ -299,10 +299,12 @@ class AwgTrafficCollector:
         self.command_runner = command_runner or self._default_command_runner
 
     def _default_command_runner(self, cmd: str) -> str:
-        """Выполнение команды `awg show` в системе."""
+        """Выполнение команды `awg show` в системе без shell=True."""
+        import shlex
+        args = shlex.split(cmd)
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            args,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=15,
@@ -345,7 +347,10 @@ def evaluate_profile_quota(profile_public_id: str, store: Store) -> QuotaEvaluat
             is_exceeded=False,
         )
 
-    slots = store.list_awg_slots(profile_public_id)
+    if hasattr(store, "list_all_awg_slot_configs"):
+        slots = store.list_all_awg_slot_configs(profile_public_id)
+    else:
+        slots = store.list_awg_slots(profile_public_id)
     active_slots = [s for s in slots if s.get("enabled")]
     disabled_slots = [s for s in slots if not s.get("enabled")]
 
@@ -397,14 +402,19 @@ def enforce_quota_soft_disable(
     for slot in evaluation.active_slots:
         slot_id = slot["id"]
         pubkey = slot["public_key"]
-        server_code = slot.get("server_code", "nl")
 
         # Отключаем слот в базе данных
         store.set_awg_slot_enabled(slot_id, False)
         newly_disabled_keys.append(pubkey)
 
-        # Удаляем пир из оперативной памяти ядра (если передан обработчик)
-        if kernel_peer_remover:
+    # Reconcile/remove ALL exceeded slots from kernel even if DB enabled=0 was already set
+    # (e.g. set by another cluster node or after a transient kernel removal failure).
+    if kernel_peer_remover:
+        for slot in (*evaluation.active_slots, *evaluation.disabled_slots):
+            pubkey = slot.get("public_key")
+            if not pubkey:
+                continue
+            server_code = slot.get("server_code", "nl")
             try:
                 kernel_peer_remover(server_code, pubkey)
             except Exception as exc:

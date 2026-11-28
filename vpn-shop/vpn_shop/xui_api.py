@@ -124,11 +124,15 @@ class XuiApiClient:
             self._logged_in = True
 
     @staticmethod
-    def _should_retry_after_reauth(path: str, exc: XuiApiError) -> bool:
+    def _should_retry_after_reauth(path: str, exc: XuiApiError, method: str = "GET") -> bool:
         message = str(exc)
         if not path.startswith("/panel/api/"):
             return False
-        return any(token in message for token in ("HTTP 401", "HTTP 403", "HTTP 404"))
+        if any(token in message for token in ("HTTP 401", "HTTP 403")):
+            return True
+        if method.upper() == "GET" and "HTTP 404" in message:
+            return True
+        return False
 
     def _reset_session(self) -> None:
         with self._lock:
@@ -142,7 +146,7 @@ class XuiApiClient:
             try:
                 return self._request(method, path, payload)
             except XuiApiError as exc:
-                if not self._logged_in or not self._should_retry_after_reauth(path, exc):
+                if not self._logged_in or not self._should_retry_after_reauth(path, exc, method=method):
                     raise
             self._reset_session()
             self.login()
@@ -150,10 +154,11 @@ class XuiApiClient:
 
     @staticmethod
     def _unwrap(response: Any) -> Any:
-        if isinstance(response, dict) and "obj" in response:
+        if isinstance(response, dict):
             if response.get("success") is False:
                 raise XuiApiError(response.get("msg") or "3x-ui API call failed")
-            return response["obj"]
+            if "obj" in response:
+                return response["obj"]
         return response
 
     def get_inbounds(self) -> list[dict[str, Any]]:
@@ -178,7 +183,7 @@ class XuiApiClient:
         raise XuiApiError(f"Inbound {inbound_id} not found")
 
     def add_client(self, inbound_id: int, client: dict[str, Any]) -> None:
-        self._api(
+        response = self._api(
             "POST",
             "/panel/api/clients/add",
             {
@@ -186,9 +191,10 @@ class XuiApiClient:
                 "inboundIds": [inbound_id],
             },
         )
+        self._unwrap(response)
 
     def update_client(self, inbound_id: int, client_key: str, client: dict[str, Any]) -> None:
-        self._api(
+        response = self._api(
             "POST",
             f"/panel/api/clients/update/{urllib.parse.quote(client_key, safe='')}",
             {
@@ -196,6 +202,7 @@ class XuiApiClient:
                 "inboundIds": [inbound_id],
             },
         )
+        self._unwrap(response)
 
     def delete_client(self, inbound_id: int, client_key: str) -> None:
         response = self._api(

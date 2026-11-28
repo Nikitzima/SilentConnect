@@ -305,9 +305,9 @@ def merge_profiles(nl, fi, base, stats: Stats, dry_run: bool) -> dict[int, int]:
                     "last_renewed_at=?",
                     "status=?",
                     "deleted_at=?",
-                    "xui_client_id=COALESCE(?, xui_client_id)",
-                    "family_label=COALESCE(?, family_label)",
-                    "notes=COALESCE(?, notes)",
+                    "xui_client_id=COALESCE(NULLIF(xui_client_id, ''), ?)",
+                    "family_label=COALESCE(NULLIF(family_label, ''), NULLIF(?, ''))",
+                    "notes=COALESCE(NULLIF(notes, ''), NULLIF(?, ''))",
                 ]
                 params: list[Any] = [
                     expires,
@@ -472,15 +472,45 @@ def merge_awg_peers(nl, fi, stats: Stats, dry_run: bool) -> None:
 def merge_awg_slots(nl, fi, base, stats: Stats, dry_run: bool) -> None:
     if not table_exists(fi, "awg_slots") or not table_exists(nl, "awg_slots"):
         return
+    nl_cols = set(columns(nl, "awg_slots"))
+    has_server_code = "server_code" in nl_cols
     for fs in fi.execute("SELECT * FROM awg_slots").fetchall():
-        ns_ = nl.execute("SELECT * FROM awg_slots WHERE profile_public_id = ? AND slot_index = ?", (fs["profile_public_id"], fs["slot_index"])).fetchone()
+        srv_code = str(fs["server_code"] or "nl") if (has_server_code and "server_code" in fs.keys()) else "nl"
+        if has_server_code:
+            ns_ = nl.execute(
+                "SELECT * FROM awg_slots WHERE profile_public_id = ? AND slot_index = ? AND server_code = ?",
+                (fs["profile_public_id"], fs["slot_index"], srv_code),
+            ).fetchone()
+        else:
+            ns_ = nl.execute(
+                "SELECT * FROM awg_slots WHERE profile_public_id = ? AND slot_index = ?",
+                (fs["profile_public_id"], fs["slot_index"]),
+            ).fetchone()
         if ns_ is None:
+            # Guard against UNIQUE(server_code, client_ip) collision
+            if has_server_code and "client_ip" in fs.keys() and fs["client_ip"]:
+                ip_clash = nl.execute(
+                    "SELECT id FROM awg_slots WHERE server_code = ? AND client_ip = ?",
+                    (srv_code, fs["client_ip"]),
+                ).fetchone()
+                if ip_clash is not None:
+                    stats.conflict(f"awg_slots IP collision ({srv_code}, {fs['client_ip']}) for {fs['profile_public_id']} slot {fs['slot_index']}; skipping insert")
+                    continue
             insert_row(nl, "awg_slots", fs, dry_run=dry_run)
             stats.inc("awg_slots_inserted")
             continue
         fi_updated = int(fs["updated_at"] or fs["created_at"] or 0)
         nl_updated = int(ns_["updated_at"] or ns_["created_at"] or 0)
         if fi_updated > nl_updated:
+            # Avoid UNIQUE(server_code, client_ip) collision on update
+            if has_server_code and "client_ip" in fs.keys() and fs["client_ip"]:
+                ip_clash = nl.execute(
+                    "SELECT id FROM awg_slots WHERE server_code = ? AND client_ip = ? AND id != ?",
+                    (srv_code, fs["client_ip"], ns_["id"]),
+                ).fetchone()
+                if ip_clash is not None:
+                    stats.conflict(f"awg_slots IP collision on update ({srv_code}, {fs['client_ip']}); keeping NL row")
+                    continue
             non_id_cols = [c for c in columns(nl, "awg_slots") if c != "id" and c in fs.keys()]
             set_clause = ", ".join(f"{c} = ?" for c in non_id_cols)
             if not dry_run:
@@ -491,22 +521,44 @@ def merge_awg_slots(nl, fi, base, stats: Stats, dry_run: bool) -> None:
 def merge_awg_traffic_ledger(nl, fi, stats: Stats, dry_run: bool) -> None:
     if not table_exists(fi, "awg_traffic_ledger") or not table_exists(nl, "awg_traffic_ledger"):
         return
+    nl_cols = set(columns(nl, "awg_traffic_ledger"))
+    required_cols = {"node_id", "profile_public_id", "delta_rx_bytes", "delta_tx_bytes", "collected_at"}
+    if not required_cols.issubset(nl_cols):
+        return
     for fl in fi.execute("SELECT * FROM awg_traffic_ledger").fetchall():
-        nl_ = nl.execute("SELECT * FROM awg_traffic_ledger WHERE server_code = ? AND public_key = ?", (fl["server_code"], fl["public_key"])).fetchone()
-        if nl_ is None:
-            insert_row(nl, "awg_traffic_ledger", fl, dry_run=dry_run)
-            stats.inc("awg_traffic_ledger_inserted")
+        exists = nl.execute(
+            """
+            SELECT 1 FROM awg_traffic_ledger
+            WHERE node_id = ? AND profile_public_id = ? AND collected_at = ?
+              AND delta_rx_bytes = ? AND delta_tx_bytes = ?
+            LIMIT 1
+            """,
+            (
+                fl["node_id"],
+                fl["profile_public_id"],
+                int(fl["collected_at"] or 0),
+                int(fl["delta_rx_bytes"] or 0),
+                int(fl["delta_tx_bytes"] or 0),
+            ),
+        ).fetchone()
+        if exists is not None:
             continue
-        merged_rx = max(int(nl_["total_rx_bytes"] or 0), int(fl["total_rx_bytes"] or 0))
-        merged_tx = max(int(nl_["total_tx_bytes"] or 0), int(fl["total_tx_bytes"] or 0))
-        winner = fl if int(fl["updated_at"] or 0) >= int(nl_["updated_at"] or 0) else nl_
-        if merged_rx != int(nl_["total_rx_bytes"] or 0) or merged_tx != int(nl_["total_tx_bytes"] or 0):
-            if not dry_run:
-                nl.execute(
-                    "UPDATE awg_traffic_ledger SET last_rx_bytes = ?, last_tx_bytes = ?, total_rx_bytes = ?, total_tx_bytes = ?, updated_at = ? WHERE server_code = ? AND public_key = ?",
-                    (winner["last_rx_bytes"], winner["last_tx_bytes"], merged_rx, merged_tx, winner["updated_at"], fl["server_code"], fl["public_key"])
-                )
-            stats.inc("awg_traffic_ledger_updated")
+        if not dry_run:
+            nl.execute(
+                """
+                INSERT INTO awg_traffic_ledger(
+                    node_id, slot_id, profile_public_id, delta_rx_bytes, delta_tx_bytes, collected_at
+                ) VALUES(?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    fl["node_id"],
+                    fl["profile_public_id"],
+                    int(fl["delta_rx_bytes"] or 0),
+                    int(fl["delta_tx_bytes"] or 0),
+                    int(fl["collected_at"] or 0),
+                ),
+            )
+        stats.inc("awg_traffic_ledger_inserted")
 
 
 def merge_openflux_slots(nl, fi, stats: Stats, dry_run: bool) -> None:

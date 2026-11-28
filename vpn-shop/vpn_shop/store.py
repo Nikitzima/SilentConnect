@@ -904,7 +904,7 @@ class Store:
                     """
                     UPDATE promo_codes
                     SET used_count = used_count + 1, last_used_at = ?
-                    WHERE id = ? AND enabled = 1 AND used_count < max_uses
+                    WHERE id = ? AND enabled = 1 AND (max_uses <= 0 OR used_count < max_uses)
                       AND (expires_at IS NULL OR expires_at > ?)
                     """,
                     (now, int(promo_id), now),
@@ -1090,14 +1090,32 @@ class Store:
             except Exception:
                 meta = {}
 
-        # Check deterministic token from subscription cabinet
-        target_sub = str(meta.get("target_sub_id") or "").strip()
-        if not target_sub:
-            prof = self.get_profile_for_order(public_id_value)
-            if prof:
-                target_sub = str(prof.get("xui_client_id") or prof.get("public_id") or "").strip()
-        if target_sub:
-            if any(constant_time_equals(cand, token) for cand in derive_sub_order_token_candidates(public_id_value, target_sub)):
+        # Check deterministic token from subscription cabinet across all canonical sub_id candidates
+        sub_candidates: list[str] = []
+        for raw_cand in (
+            meta.get("target_sub_id"),
+            meta.get("sub_id"),
+            meta.get("xui_sub_id"),
+            meta.get("xui_client_id"),
+            meta.get("profile_public_id"),
+            meta.get("renewal_profile_public_id"),
+            order.get("public_id"),
+        ):
+            val = str(raw_cand or "").strip()
+            if val and val not in sub_candidates:
+                sub_candidates.append(val)
+        prof = self.get_profile_for_order(public_id_value)
+        if prof:
+            for raw_cand in (
+                prof.get("xui_sub_id"),
+                prof.get("xui_client_id"),
+                prof.get("public_id"),
+            ):
+                val = str(raw_cand or "").strip()
+                if val and val not in sub_candidates:
+                    sub_candidates.append(val)
+        for sub_cand in sub_candidates:
+            if any(constant_time_equals(cand, token) for cand in derive_sub_order_token_candidates(public_id_value, sub_cand)):
                 return order
 
         if not stored:
@@ -1113,20 +1131,27 @@ class Store:
         now = now_ts()
         clean_email = email.strip().lower()
         with self.transaction() as conn:
-            # Each new link cancels and supersedes any previously generated active links for this email
-            conn.execute(
-                """
-                UPDATE magic_links SET expires_at = ?
-                WHERE email = ? AND expires_at > ?
-                """,
-                (now - 1, clean_email, now),
-            )
             conn.execute(
                 """
                 INSERT INTO magic_links(token_hash, email, created_at, expires_at, used_at, request_ip)
                 VALUES(?, ?, ?, ?, NULL, ?)
                 """,
                 (hash_token(token, purpose="magic_link"), clean_email, now, now + int(ttl_seconds), request_ip),
+            )
+            # Keep a bounded active set (latest 3 active links) so unauthenticated requests cannot DoS active sessions
+            conn.execute(
+                """
+                UPDATE magic_links
+                SET expires_at = ?
+                WHERE email = ? AND expires_at > ?
+                  AND token_hash NOT IN (
+                      SELECT token_hash FROM magic_links
+                      WHERE email = ? AND expires_at > ?
+                      ORDER BY created_at DESC, rowid DESC
+                      LIMIT 3
+                  )
+                """,
+                (now - 1, clean_email, now, clean_email, now),
             )
             # Housekeeping: drop expired links older than a day.
             conn.execute("DELETE FROM magic_links WHERE expires_at < ?", (now - 86400,))
@@ -1235,16 +1260,10 @@ class Store:
                     pass
         if "private_key_enc" in result and isinstance(result["private_key_enc"], str):
             from .security import decrypt_wg_secret
-            try:
-                result["private_key_enc"] = decrypt_wg_secret(result["private_key_enc"])
-            except Exception:
-                pass
+            result["private_key_enc"] = decrypt_wg_secret(result["private_key_enc"])
         if "preshared_key" in result and isinstance(result["preshared_key"], str):
             from .security import decrypt_wg_secret
-            try:
-                result["preshared_key"] = decrypt_wg_secret(result["preshared_key"])
-            except Exception:
-                pass
+            result["preshared_key"] = decrypt_wg_secret(result["preshared_key"])
         return result
 
     def get_session(self, chat_id: int | str) -> dict[str, Any] | None:
@@ -1310,7 +1329,7 @@ class Store:
 
     def list_chat_ids_by_scope(self, scope: str) -> list[str]:
         if scope == "admin":
-            # Strictly return ONLY configured admin TG IDs (xui_admin: 123456789)
+            # Strictly return ONLY configured admin TG IDs
             admin_ids: list[str] = []
             if getattr(self, "settings", None) and getattr(self.settings, "admin_user_ids", None):
                 admin_ids = [str(uid).strip() for uid in self.settings.admin_user_ids if str(uid).strip()]
@@ -1318,8 +1337,6 @@ class Store:
                 raw_env = os.environ.get("ADMIN_TG_IDS", "").strip()
                 if raw_env:
                     admin_ids = [s.strip().strip('"\'') for s in raw_env.split(",") if s.strip().strip('"\'')]
-            if not admin_ids:
-                admin_ids = ["123456789"]
             # Deduplicate while preserving order
             seen = set()
             result = []
@@ -1482,7 +1499,10 @@ class Store:
             return False
         if promo.get("expires_at") and int(promo["expires_at"]) < now_ts():
             return False
-        return int(promo.get("used_count") or 0) < int(promo.get("max_uses") or 0)
+        max_uses = int(promo.get("max_uses") or 0)
+        if max_uses <= 0:
+            return True
+        return int(promo.get("used_count") or 0) < max_uses
 
     def get_valid_promo_by_id(self, promo_id: int) -> dict[str, Any] | None:
         now = now_ts()
@@ -1492,7 +1512,7 @@ class Store:
                 SELECT * FROM promo_codes
                 WHERE id = ?
                   AND enabled = 1
-                  AND used_count < max_uses
+                  AND (max_uses <= 0 OR used_count < max_uses)
                   AND (expires_at IS NULL OR expires_at > ?)
                 """,
                 (int(promo_id), now),
@@ -1509,7 +1529,7 @@ class Store:
                 SELECT * FROM promo_codes
                 WHERE code_hash IN ({placeholders})
                   AND enabled = 1
-                  AND used_count < max_uses
+                  AND (max_uses <= 0 OR used_count < max_uses)
                   AND (expires_at IS NULL OR expires_at > ?)
                 LIMIT 1
                 """,
@@ -1568,7 +1588,7 @@ class Store:
                     SET used_count = used_count + 1, last_used_at = ?
                     WHERE id = ?
                       AND enabled = 1
-                      AND used_count < max_uses
+                      AND (max_uses <= 0 OR used_count < max_uses)
                       AND (expires_at IS NULL OR expires_at > ?)
                     RETURNING *
                     """,
@@ -1583,7 +1603,7 @@ class Store:
                     SET used_count = used_count + 1, last_used_at = ?
                     WHERE code_hash IN ({placeholders})
                       AND enabled = 1
-                      AND used_count < max_uses
+                      AND (max_uses <= 0 OR used_count < max_uses)
                       AND (expires_at IS NULL OR expires_at > ?)
                     RETURNING *
                     """,
@@ -2003,22 +2023,43 @@ class Store:
         *,
         statuses: tuple[str, ...] = ("waiting_payment",),
     ) -> list[dict[str, Any]]:
-        orders = self.list_open_orders_for_chat(chat_id, statuses=statuses)
-        if not orders:
+        allowed_statuses = tuple(
+            s for s in statuses if s in ("waiting_payment", "auto_provision", "pending_provision", "failed")
+        )
+        if not allowed_statuses:
             return []
-        now = now_ts()
-        public_ids = [str(order["public_id"]) for order in orders]
-        placeholders = ",".join("?" for _ in public_ids)
-        with self._connect() as conn:
-            conn.execute(
+        placeholders = ",".join("?" for _ in allowed_statuses)
+        cancelled: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            rows = conn.execute(
                 f"""
-                UPDATE orders
-                SET status = 'cancelled', updated_at = ?, closed_at = ?
-                WHERE public_id IN ({placeholders})
+                SELECT *
+                FROM orders
+                WHERE customer_chat_id = ?
+                  AND closed_at IS NULL
+                  AND status IN ({placeholders})
+                ORDER BY created_at ASC, id ASC
                 """,
-                [now, now, *public_ids],
-            )
-        return orders
+                [str(chat_id), *allowed_statuses],
+            ).fetchall()
+            for row in rows:
+                order = self._row_to_dict(row) or {}
+                pid = str(order.get("public_id") or "")
+                if not pid:
+                    continue
+                try:
+                    self.transition_order(
+                        pid,
+                        "cancelled",
+                        expected_from=allowed_statuses,
+                        actor="chat_cancel",
+                        reason="cancel_open_orders_for_chat",
+                        conn=conn,
+                    )
+                    cancelled.append(order)
+                except OrderStateError:
+                    continue
+        return cancelled
 
     def expire_waiting_payment_orders_for_chat(
         self,
@@ -2026,26 +2067,39 @@ class Store:
         *,
         older_than_seconds: int,
     ) -> list[dict[str, Any]]:
-        orders = self.list_open_orders_for_chat(chat_id, statuses=("waiting_payment",))
-        if not orders:
-            return []
         cutoff = now_ts() - int(older_than_seconds)
-        expired_orders = [order for order in orders if int(order.get("created_at") or 0) <= cutoff]
-        if not expired_orders:
-            return []
-        now = now_ts()
-        public_ids = [str(order["public_id"]) for order in expired_orders]
-        placeholders = ",".join("?" for _ in public_ids)
-        with self._connect() as conn:
-            conn.execute(
-                f"""
-                UPDATE orders
-                SET status = 'cancelled', updated_at = ?, closed_at = ?
-                WHERE public_id IN ({placeholders})
+        expired: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM orders
+                WHERE customer_chat_id = ?
+                  AND closed_at IS NULL
+                  AND status = 'waiting_payment'
+                  AND created_at <= ?
+                ORDER BY created_at ASC, id ASC
                 """,
-                [now, now, *public_ids],
-            )
-        return expired_orders
+                (str(chat_id), cutoff),
+            ).fetchall()
+            for row in rows:
+                order = self._row_to_dict(row) or {}
+                pid = str(order.get("public_id") or "")
+                if not pid:
+                    continue
+                try:
+                    self.transition_order(
+                        pid,
+                        "cancelled",
+                        expected_from=("waiting_payment",),
+                        actor="chat_expire",
+                        reason="expire_waiting_payment_orders_for_chat",
+                        conn=conn,
+                    )
+                    expired.append(order)
+                except OrderStateError:
+                    continue
+        return expired
 
     def get_order_by_manager_message(self, manager_chat_id: int | str, manager_message_id: int) -> dict[str, Any] | None:
         with self.read_connection() as conn:
@@ -2151,9 +2205,18 @@ class Store:
         user_id: int | str,
         chat_id: int | str,
         source_order_public_id: str | None = None,
-    ) -> None:
+        allow_reassign: bool = False,
+    ) -> bool:
         now = now_ts()
+        uid = str(user_id)
+        cid = str(chat_id)
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT user_id FROM profile_owners WHERE profile_public_id = ?",
+                (profile_public_id,),
+            ).fetchone()
+            if existing is not None and str(existing["user_id"]) != uid and not allow_reassign:
+                return False
             conn.execute(
                 """
                 INSERT INTO profile_owners(
@@ -2168,13 +2231,14 @@ class Store:
                 """,
                 (
                     profile_public_id,
-                    str(user_id),
-                    str(chat_id),
+                    uid,
+                    cid,
                     source_order_public_id,
                     now,
                     now,
                 ),
             )
+        return True
 
     def get_latest_renewable_profile_for_user(
         self,
@@ -2358,28 +2422,33 @@ class Store:
         expires_at: int,
         *,
         reset_awg_quota: bool = True,
+        device_limit: int | None = None,
     ) -> dict[str, Any]:
         now = now_ts()
+        set_clauses = [
+            "expires_at = ?",
+            "last_renewed_at = ?",
+            "status = 'active'",
+            "deleted_at = NULL",
+        ]
+        params: list[Any] = [int(expires_at), now]
+        if reset_awg_quota:
+            set_clauses.extend(["awg_used_bytes = 0", "awg_reset_at = ?"])
+            params.append(int(expires_at))
+        if device_limit is not None:
+            eff_limit = max(1, min(9, int(device_limit)))
+            set_clauses.extend(["device_limit = ?", "awg_quota_bytes = ?"])
+            params.extend([eff_limit, default_awg_quota_bytes_for_devices(eff_limit)])
+        params.append(profile_public_id)
         with self._connect() as conn:
-            if reset_awg_quota:
-                conn.execute(
-                    """
-                    UPDATE profiles
-                    SET expires_at = ?, last_renewed_at = ?, status = 'active', deleted_at = NULL,
-                        awg_used_bytes = 0, awg_reset_at = ?
-                    WHERE public_id = ? AND status != 'deleted'
-                    """,
-                    (int(expires_at), now, int(expires_at), profile_public_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE profiles
-                    SET expires_at = ?, last_renewed_at = ?, status = 'active', deleted_at = NULL
-                    WHERE public_id = ? AND status != 'deleted'
-                    """,
-                    (int(expires_at), now, profile_public_id),
-                )
+            conn.execute(
+                f"""
+                UPDATE profiles
+                SET {", ".join(set_clauses)}
+                WHERE public_id = ? AND status != 'deleted'
+                """,
+                tuple(params),
+            )
             row = conn.execute("SELECT * FROM profiles WHERE public_id = ?", (profile_public_id,)).fetchone()
         return self._row_to_dict(row) or {}
 
@@ -2714,10 +2783,27 @@ class Store:
         clauses = []
         params: list[Any] = []
         if customer_chat_id is not None and str(customer_chat_id).strip():
-            clauses.append("customer_chat_id = ?")
-            params.append(str(customer_chat_id))
+            chat_key = str(customer_chat_id).strip()
+            clauses.append("o.customer_chat_id = ?")
+            params.append(chat_key)
+            clauses.append(
+                "o.public_id IN ("
+                "SELECT po.source_order_public_id FROM profile_owners po "
+                "WHERE (po.user_id = ? OR po.chat_id = ?) "
+                "AND po.source_order_public_id IS NOT NULL"
+                ")"
+            )
+            params.extend([chat_key, chat_key])
+            clauses.append(
+                "o.provisioned_profile_id IN ("
+                "SELECT p.id FROM profile_owners po "
+                "JOIN profiles p ON p.public_id = po.profile_public_id "
+                "WHERE po.user_id = ? OR po.chat_id = ?"
+                ")"
+            )
+            params.extend([chat_key, chat_key])
         if customer_email is not None and str(customer_email).strip():
-            clauses.append("LOWER(customer_email) = ?")
+            clauses.append("LOWER(o.customer_email) = ?")
             params.append(str(customer_email).strip().lower())
         if not clauses:
             return 0
@@ -2725,10 +2811,10 @@ class Store:
         with self.read_connection() as conn:
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) AS c FROM orders
+                SELECT COUNT(DISTINCT o.id) AS c FROM orders o
                 WHERE ({where_clause})
-                  AND final_price_rub > 0
-                  AND status = 'delivered'
+                  AND o.final_price_rub > 0
+                  AND o.status = 'delivered'
                 """,
                 params,
             ).fetchone()
@@ -2769,17 +2855,47 @@ class Store:
                 return "self", referrer
 
             # Anti-retroactive protection (Requirement 5):
-            # Check if user has existing completed or waiting paid orders.
+            # Check if user has existing completed or waiting paid orders, including
+            # anonymous orders whose customer_chat_id was cleared after delivery.
             user_key = str(referred_user_id).strip()
+            chat_key = str(referred_chat_id).strip()
             prior_order = conn.execute(
                 """
-                SELECT 1 FROM orders
-                WHERE (customer_chat_id = ? OR LOWER(customer_email) = ?)
-                  AND final_price_rub > 0
-                  AND status IN ('delivered', 'waiting_payment')
+                SELECT 1 FROM orders o
+                WHERE (
+                    o.customer_chat_id = ?
+                    OR o.customer_chat_id = ?
+                    OR LOWER(o.customer_email) = ?
+                    OR o.public_id IN (
+                        SELECT po.source_order_public_id
+                        FROM profile_owners po
+                        WHERE (po.user_id IN (?, ?) OR po.chat_id IN (?, ?))
+                          AND po.source_order_public_id IS NOT NULL
+                    )
+                    OR o.provisioned_profile_id IN (
+                        SELECT p.id
+                        FROM profile_owners po
+                        JOIN profiles p ON p.public_id = po.profile_public_id
+                        WHERE po.user_id IN (?, ?) OR po.chat_id IN (?, ?)
+                    )
+                )
+                  AND o.final_price_rub > 0
+                  AND o.status IN ('delivered', 'waiting_payment')
                 LIMIT 1
                 """,
-                (user_key, user_key.lower()),
+                (
+                    user_key,
+                    chat_key,
+                    user_key.lower(),
+                    user_key,
+                    chat_key,
+                    user_key,
+                    chat_key,
+                    user_key,
+                    chat_key,
+                    user_key,
+                    chat_key,
+                ),
             ).fetchone()
             if prior_order is not None:
                 return "already_customer", None
@@ -3150,7 +3266,7 @@ class Store:
         amount_rub: int | None = None,
     ) -> dict[str, Any] | None:
         now = now_ts()
-        with self._connect() as conn:
+        with self.transaction() as conn:
             # Calculate current debt
             bal_row = conn.execute(
                 """
@@ -3895,10 +4011,34 @@ class Store:
             )
             quota_bytes = int(prof.get("awg_quota_bytes") or 0)
             if str(prof.get("status") or "active") == "active" and (quota_bytes <= 0 or new_used < quota_bytes):
-                conn.execute(
-                    "UPDATE awg_slots SET enabled = 1, updated_at = ? WHERE profile_public_id = ? AND enabled = 0",
-                    (now, profile_public_id),
-                )
+                # Re-enable ONLY one (most recently updated) slot per slot_index that currently has
+                # NO active country, so country-switched disabled slots are never resurrected.
+                inactive_indices = conn.execute(
+                    """
+                    SELECT DISTINCT slot_index
+                    FROM awg_slots
+                    WHERE profile_public_id = ?
+                    GROUP BY slot_index
+                    HAVING MAX(enabled) = 0
+                    """,
+                    (profile_public_id,),
+                ).fetchall()
+                for idx_row in inactive_indices:
+                    slot_idx = int(idx_row["slot_index"])
+                    latest = conn.execute(
+                        """
+                        SELECT id FROM awg_slots
+                        WHERE profile_public_id = ? AND slot_index = ?
+                        ORDER BY updated_at DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (profile_public_id, slot_idx),
+                    ).fetchone()
+                    if latest:
+                        conn.execute(
+                            "UPDATE awg_slots SET enabled = 1, updated_at = ? WHERE id = ?",
+                            (now, int(latest["id"])),
+                        )
 
         return self.get_awg_profile_quota(profile_public_id)
 

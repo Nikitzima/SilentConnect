@@ -57,6 +57,7 @@ DEFAULT_MAILRU_USER = os.environ.get("MAILRU_USER", "")
 DEFAULT_MAILRU_PASS = os.environ.get("MAILRU_PASS", "")
 DEFAULT_MAILRU_FOLDER = os.environ.get("MAILRU_FOLDER", "openflux_docs")
 DEFAULT_TEMPLATE_PATH = os.environ.get("OPENFLUX_TEMPLATE_PATH", "/opt/openflux/template.docx")
+CLUSTER_KNOWN_HOSTS_PATH = os.environ.get("CLUSTER_KNOWN_HOSTS_PATH", "/root/.ssh/cluster_known_hosts")
 
 SERVERS: dict[str, dict[str, Any]] = {
     "nl": {
@@ -582,7 +583,8 @@ def run_node_command(server_code: str, cmd: str, timeout: int = 15) -> tuple[int
     # If target is PL, we route via FI or direct
     ssh_cmd = [
         "ssh",
-        "-o", "StrictHostKeyChecking=no",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={CLUSTER_KNOWN_HOSTS_PATH}",
         "-o", "BatchMode=yes",
         "-o", f"ConnectTimeout={min(5, timeout)}",
         f"root@{target_ip}",
@@ -603,11 +605,16 @@ def run_node_command(server_code: str, cmd: str, timeout: int = 15) -> tuple[int
                 fi_host = get_server_ip("fi")
                 jump_cmd = [
                     "ssh",
-                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "StrictHostKeyChecking=yes",
+                    "-o", f"UserKnownHostsFile={CLUSTER_KNOWN_HOSTS_PATH}",
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
                     f"root@{fi_host}",
-                    f"ssh -o StrictHostKeyChecking=no -o BatchMode=yes root@{target_ip} {shlex.quote(cmd)}",
+                    (
+                        f"ssh -o StrictHostKeyChecking=yes "
+                        f"-o UserKnownHostsFile={shlex.quote(CLUSTER_KNOWN_HOSTS_PATH)} "
+                        f"-o BatchMode=yes root@{target_ip} {shlex.quote(cmd)}"
+                    ),
                 ]
                 jump_res = subprocess.run(
                     jump_cmd,

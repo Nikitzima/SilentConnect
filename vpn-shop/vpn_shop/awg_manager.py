@@ -676,6 +676,11 @@ def create_peer(sub_id: str, server_code: str = "nl") -> dict[str, Any]:
     """Создать пир на указанном сервере и привязать к sub_id. Возвращает запись пира."""
     ensure_table()
     server_code = (server_code or "nl").lower().strip()
+    with master_node_lock(server_code):
+        return _create_peer_locked(sub_id, server_code)
+
+
+def _create_peer_locked(sub_id: str, server_code: str) -> dict[str, Any]:
     srv = _get_server(server_code)
 
     existing = get_peer(sub_id, server_code=server_code)

@@ -222,6 +222,19 @@ class Provisioner:
                 duration_days=int(order["duration_days"]),
                 device_limit=order_meta.get("device_limit"),
             )
+            xhttp_renewal_pid = str(
+                order_meta.get("renewal_xhttp_profile_public_id")
+                or order_meta.get("xhttp_profile_public_id")
+                or ""
+            ).strip()
+            if xhttp_renewal_pid and xhttp_renewal_pid != renewal_profile_public_id:
+                xhttp_res = self.renew_profile(
+                    profile_public_id=xhttp_renewal_pid,
+                    duration_days=int(order["duration_days"]),
+                    device_limit=order_meta.get("device_limit"),
+                )
+                res["xhttp_profile"] = xhttp_res["profile"]
+                res["xhttp_sub_id"] = xhttp_res["sub_id"]
             self.store.link_order_profile(order["public_id"], renewal_profile_public_id)
             return res
 
@@ -386,7 +399,7 @@ class Provisioner:
         except Exception:
             pass
         self.xui_db.update_client_expiry_direct(inbound_id, str(profile["xui_email"]), to_xui_ms(new_expires_at), enable=True, device_limit=device_limit)
-        updated_profile = self.store.extend_profile(profile_public_id, new_expires_at)
+        updated_profile = self.store.extend_profile(profile_public_id, new_expires_at, device_limit=device_limit)
         sub_id = str(client.get("subId") or "")
         if not sub_id:
             raise RuntimeError(f"Profile {profile_public_id} has no subId in x-ui.db")
@@ -502,3 +515,49 @@ def revoke_profile_access(store: Store, xui_db: XuiDatabase | None, profile_id: 
                 )
     except Exception as exc:
         LOGGER.warning("Could not disable X-UI client for profile %s: %s", profile_id, exc)
+
+
+def revoke_order_profiles(
+    store: Store,
+    xui_db: XuiDatabase | None,
+    order: dict[str, Any],
+    *,
+    revoke_fn: Any = None,
+) -> list[str]:
+    """Resolve and revoke ALL profile public_ids linked to an order (including hybrid TCP + XHTTP).
+
+    Never passes numeric primary keys (prof['id'] or order['provisioned_profile_id']).
+    """
+    profile_public_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Any) -> None:
+        pid = str(candidate or "").strip()
+        if not pid or pid.isdigit() or pid in seen:
+            return
+        seen.add(pid)
+        profile_public_ids.append(pid)
+
+    order_public_id = str(order.get("public_id") or "").strip()
+    if order_public_id:
+        prof = store.get_profile_for_order(order_public_id)
+        if prof:
+            _add(prof.get("public_id"))
+
+    meta = order.get("meta_json")
+    if isinstance(meta, dict):
+        for key in (
+            "profile_public_id",
+            "tcp_profile_public_id",
+            "xhttp_profile_public_id",
+            "renewal_profile_public_id",
+            "renewal_xhttp_profile_public_id",
+        ):
+            _add(meta.get(key))
+
+    for pid in profile_public_ids:
+        if revoke_fn is not None:
+            revoke_fn(pid)
+        else:
+            revoke_profile_access(store, xui_db, pid)
+    return profile_public_ids

@@ -140,7 +140,7 @@ class Settings:
     cf_turnstile_secret_key: str
     cf_api_token: str = ""
     cf_zone_id: str = ""
-    secret_segment: str = "my-secret-sub"
+    secret_segment: str = ""
     cf_turnstile_enabled: bool = True
     platega_merchant_id_bot: str = "00000000-0000-0000-0000-000000000001"
     platega_merchant_id_web: str = "00000000-0000-0000-0000-000000000002"

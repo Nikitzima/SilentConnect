@@ -344,6 +344,10 @@ class XuiReconciler:
                         api_ok = False
                         errors.append(f"update {email} ib={ib_id}: {exc}")
 
+                if not api_ok:
+                    LOGGER.warning("Skipping local x-ui.db direct fix for %s because X-UI API failed", email)
+                    continue
+
                 db_direct_fixes.append((prof, should_enable, exp_ms, sub_id, dev_limit))
                 if needs_add_inbounds:
                     added_count += 1
@@ -593,7 +597,11 @@ class XuiReconciler:
                 process_cluster_traffic_sync(
                     self.store,
                     payload,
-                    kernel_peer_remover=lambda srv, pub: awg_manager.remove_slot_peer(local_node, pub),
+                    kernel_peer_remover=lambda srv, pub: (
+                        awg_manager.remove_slot_peer(local_node, pub)
+                        if (srv or "").strip().lower() == local_node
+                        else False
+                    ),
                 )
         except Exception as exc:
             LOGGER.debug("Local AWG traffic collection skipped on %s: %s", local_node, exc)

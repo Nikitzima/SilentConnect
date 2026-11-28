@@ -3,12 +3,15 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
 import threading
 import time
 from typing import Any, Iterator
+
+LOGGER = logging.getLogger(__name__)
 
 
 class XuiDatabase:
@@ -245,8 +248,11 @@ class XuiDatabase:
                         "UPDATE clients SET enable = ?, expiry_time = ?, updated_at = ? WHERE email = ?",
                         (int(enable), new_expiry_ms, now_ms, email),
                     )
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    LOGGER.error("Failed updating clients table for %s: %s", email, exc)
+                    conn.rollback()
+                    return False
 
             # 2. Update ALL inbounds that contain this client
             inbounds_rows = conn.execute("SELECT id, settings FROM inbounds").fetchall()
@@ -256,19 +262,19 @@ class XuiDatabase:
                     continue
                 try:
                     st = json.loads(settings_raw)
-                    ib_changed = False
-                    for cl in st.get("clients") or []:
-                        if str(cl.get("email") or "") == email:
-                            cl["expiryTime"] = new_expiry_ms
-                            cl["enable"] = enable
-                            if device_limit is not None:
-                                cl["limitIp"] = max(int(device_limit), 0)
-                            ib_changed = True
-                    if ib_changed:
-                        conn.execute("UPDATE inbounds SET settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False), ib_id))
-                        any_inbound_updated = True
                 except Exception:
-                    pass
+                    continue
+                ib_changed = False
+                for cl in st.get("clients") or []:
+                    if str(cl.get("email") or "") == email:
+                        cl["expiryTime"] = new_expiry_ms
+                        cl["enable"] = enable
+                        if device_limit is not None:
+                            cl["limitIp"] = max(int(device_limit), 0)
+                        ib_changed = True
+                if ib_changed:
+                    conn.execute("UPDATE inbounds SET settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False), ib_id))
+                    any_inbound_updated = True
 
             # 3. Keep client_traffics consistent - subjson reads enable/expiry from here
             try:
@@ -283,8 +289,11 @@ class XuiDatabase:
                     """,
                     (inbound_id, int(enable), email, new_expiry_ms),
                 )
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    LOGGER.error("Failed updating client_traffics for %s: %s", email, exc)
+                    conn.rollback()
+                    return False
 
             # 4. Ensure client_inbounds table mapping exists for 3x-ui v2.4+
             try:
@@ -296,26 +305,38 @@ class XuiDatabase:
                             "INSERT OR IGNORE INTO client_inbounds (client_id, inbound_id, flow_override, created_at) VALUES (?, ?, '', ?)",
                             (cid, ib_id, now_ms),
                         )
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    LOGGER.error("Failed updating client_inbounds for %s: %s", email, exc)
+                    conn.rollback()
+                    return False
 
             conn.commit()
             self.invalidate_cache()
             return True
+        except sqlite3.OperationalError as exc:
+            LOGGER.error("SQLite OperationalError in update_client_expiry_direct for %s: %s", email, exc)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
         finally:
             conn.close()
 
     def disable_expired_clients(self, now_ms: int | None = None) -> int:
         if now_ms is None:
             now_ms = int(time.time() * 1000)
-        conn = sqlite3.connect(self.path, timeout=30.0)
+        conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
         conn.execute("PRAGMA busy_timeout = 30000;")
         try:
+            conn.execute("BEGIN IMMEDIATE")
             exp_clients = conn.execute(
                 "SELECT email, uuid FROM clients WHERE enable = 1 AND expiry_time > 0 AND expiry_time <= ?",
                 (now_ms,),
             ).fetchall()
             if not exp_clients:
+                conn.execute("COMMIT")
                 return 0
 
             exp_emails = {r[0] for r in exp_clients if r[0]}
@@ -330,8 +351,9 @@ class XuiDatabase:
                     "UPDATE client_traffics SET enable = 0 WHERE enable = 1 AND expiry_time > 0 AND expiry_time <= ?",
                     (now_ms,),
                 )
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    raise
 
             inbounds_rows = conn.execute("SELECT id, settings FROM inbounds").fetchall()
             for ib_id, settings_raw in inbounds_rows:
@@ -339,19 +361,26 @@ class XuiDatabase:
                     continue
                 try:
                     st = json.loads(settings_raw)
-                    ib_changed = False
-                    for cl in st.get("clients") or []:
-                        if (cl.get("email") in exp_emails or cl.get("id") in exp_uuids) and cl.get("enable") is not False:
-                            cl["enable"] = False
-                            ib_changed = True
-                    if ib_changed:
-                        conn.execute("UPDATE inbounds SET settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False), ib_id))
                 except Exception:
-                    pass
+                    continue
+                ib_changed = False
+                for cl in st.get("clients") or []:
+                    if (cl.get("email") in exp_emails or cl.get("id") in exp_uuids) and cl.get("enable") is not False:
+                        cl["enable"] = False
+                        ib_changed = True
+                if ib_changed:
+                    conn.execute("UPDATE inbounds SET settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False), ib_id))
 
-            conn.commit()
+            conn.execute("COMMIT")
             self.invalidate_cache()
             return len(exp_clients)
+        except Exception:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 

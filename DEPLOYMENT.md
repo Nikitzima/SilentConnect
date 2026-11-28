@@ -611,12 +611,11 @@ ufw allow 80/tcp
 # Front Multiplexer (xray-dokodemo-door)
 ufw allow 443/tcp
 
-# Caddy internal reverse proxy
-ufw allow 4430/tcp
+# Note: Caddy (:4430) and VLESS Reality Vision (:9443) stay bound strictly to 127.0.0.1
+# behind dokodemo-door:443 and MUST NOT be exposed in UFW.
 
-# Xray Reality Inbounds
+# Xray Reality Direct Inbounds (XHTTP / gRPC)
 ufw allow 8443/tcp              # VLESS XHTTP Inbound
-ufw allow 9443/tcp              # VLESS Reality Vision Inbound
 ufw allow 10443/tcp             # VLESS Reality gRPC Inbound
 
 # Hysteria 2 Core and Port Hopping Range

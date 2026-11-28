@@ -129,6 +129,8 @@ class LibsqlReplicaManager:
         self._sync_lock = threading.Lock()
         self._exec_lock = threading.RLock()
         self._lock = self._exec_lock
+        self._tx_depth: int = 0
+        self._tx_owner_thread: int | None = None
         self._last_sync_at = -1e9
         self._ro_local = threading.local()
         self._ro_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=32)
@@ -294,7 +296,8 @@ class LibsqlReplicaManager:
                 return
             if not self._sync_locked("force_sync", raise_on_error=False):
                 sync_interval = getattr(self, "_sync_interval", 60.0)
-                self._last_sync_at = time.monotonic() - max(sync_interval - 300.0, 0.0)
+                retry_backoff = min(5.0, sync_interval)
+                self._last_sync_at = time.monotonic() - max(sync_interval - retry_backoff, 0.0)
 
     def sync_if_stale(self) -> None:
         """Неблокирующая фоновая проверка устаревания реплики."""
@@ -307,7 +310,8 @@ class LibsqlReplicaManager:
                         if time.monotonic() - self._last_sync_at >= self._sync_interval:
                             if not self._sync_locked("bg_sync", raise_on_error=False):
                                 sync_interval = getattr(self, "_sync_interval", 60.0)
-                                self._last_sync_at = time.monotonic() - max(sync_interval - 300.0, 0.0)
+                                retry_backoff = min(5.0, sync_interval)
+                                self._last_sync_at = time.monotonic() - max(sync_interval - retry_backoff, 0.0)
                     finally:
                         self._sync_lock.release()
 
@@ -333,11 +337,17 @@ class LibsqlConnectionProxy:
         self._tx_begin_sql: str | None = None
         self._tx_clean = False
         self._tx_lock_held = False
+        self._nested_tx = False
+        self._savepoint_name: str | None = None
         self._closed = False
         self.row_factory: Any = LibsqlRow
 
     def _get_lock(self) -> Any:
         return getattr(self._mgr, "_lock", None) or getattr(self._mgr, "_exec_lock", None)
+
+    def _mgr_tx_depth(self) -> int:
+        val = getattr(self._mgr, "_tx_depth", 0)
+        return val if isinstance(val, int) and not isinstance(val, bool) else 0
 
     def _op_lock_ctx(self) -> Any:
         """Acquire operation lock only when tx lock is not already held by this proxy."""
@@ -399,25 +409,42 @@ class LibsqlConnectionProxy:
             )()
             return LibsqlCursorWrapper(empty_cur)
 
-        # Обработка BEGIN транзакций
+        # Обработка BEGIN транзакций (поддержка вложенных транзакций через SAVEPOINT)
         if stmt_upper.startswith("BEGIN"):
             for attempt in range(2):
                 self._acquire_tx_lock()
                 try:
                     if self._mgr._conn is None:
                         raise RuntimeError("stream not found: disconnected")
+                    cur_depth = self._mgr_tx_depth()
+                    if cur_depth > 0:
+                        sp_name = f"sp_nested_{cur_depth}"
+                        cur = self._mgr._conn.execute(f"SAVEPOINT {sp_name}")
+                        self._mgr._tx_depth = cur_depth + 1
+                        self._in_transaction = True
+                        self._nested_tx = True
+                        self._savepoint_name = sp_name
+                        self._tx_begin_sql = None
+                        self._tx_clean = False
+                        return LibsqlCursorWrapper(cur)
                     cur = self._mgr._conn.execute(sql)
+                    self._mgr._tx_depth = 1
+                    self._mgr._tx_owner_thread = threading.get_ident()
                     self._in_transaction = True
+                    self._nested_tx = False
+                    self._savepoint_name = None
                     self._tx_begin_sql = sql
                     self._tx_clean = True
                     return LibsqlCursorWrapper(cur)
                 except Exception as exc:
                     self._in_transaction = False
+                    self._nested_tx = False
+                    self._savepoint_name = None
                     self._tx_begin_sql = None
                     self._tx_clean = False
                     # Release tx lock before reconnect() to preserve _sync_lock -> _exec_lock ordering.
                     self._release_tx_lock()
-                    if attempt == 0 and _is_stream_lost_error(exc):
+                    if attempt == 0 and self._mgr_tx_depth() == 0 and _is_stream_lost_error(exc):
                         LOGGER.warning("Hrana stream lost on BEGIN (%s). Reconnecting to Turso and retrying...", exc)
                         self._mgr.reconnect()
                         continue
@@ -466,6 +493,8 @@ class LibsqlConnectionProxy:
                     self._tx_begin_sql = None
                     self._tx_clean = False
                     self._wrote = False
+                    self._mgr._tx_depth = 0
+                    self._mgr._tx_owner_thread = None
                     # Release tx lock before reconnect() to preserve _sync_lock -> _exec_lock ordering.
                     self._release_tx_lock()
                     self._mgr.reconnect()
@@ -474,6 +503,8 @@ class LibsqlConnectionProxy:
                         if self._mgr._conn is None:
                             raise RuntimeError("stream not found: disconnected")
                         self._mgr._conn.execute(begin_sql)
+                        self._mgr._tx_depth = 1
+                        self._mgr._tx_owner_thread = threading.get_ident()
                         self._in_transaction = True
                         self._tx_begin_sql = begin_sql
                         self._tx_clean = True
@@ -481,6 +512,8 @@ class LibsqlConnectionProxy:
                         self._in_transaction = False
                         self._tx_begin_sql = None
                         self._tx_clean = False
+                        self._mgr._tx_depth = 0
+                        self._mgr._tx_owner_thread = None
                         self._release_tx_lock()
                         raise self._wrap_error(begin_exc) from begin_exc
                     continue
@@ -528,6 +561,28 @@ class LibsqlConnectionProxy:
     def commit(self) -> None:
         if self._closed:
             return
+        if self._nested_tx:
+            try:
+                if self._savepoint_name and self._mgr._conn is not None:
+                    with self._op_lock_ctx():
+                        self._mgr._conn.execute(f"RELEASE SAVEPOINT {self._savepoint_name}")
+            except Exception as exc:
+                raise self._wrap_error(exc) from exc
+            finally:
+                self._mgr._tx_depth = max(self._mgr_tx_depth() - 1, 0)
+                self._in_transaction = False
+                self._nested_tx = False
+                self._savepoint_name = None
+                self._tx_begin_sql = None
+                self._tx_clean = False
+                self._release_tx_lock()
+            return
+
+        if self._mgr_tx_depth() > 0 and not self._in_transaction:
+            # Inner non-transaction proxy on the same thread: do NOT commit the outer active transaction.
+            self._release_tx_lock()
+            return
+
         try:
             for attempt in range(2):
                 try:
@@ -538,6 +593,8 @@ class LibsqlConnectionProxy:
                     self._in_transaction = False
                     self._tx_begin_sql = None
                     self._tx_clean = False
+                    self._mgr._tx_depth = 0
+                    self._mgr._tx_owner_thread = None
                     break
                 except Exception as exc:
                     if attempt == 0 and not self._tx_lock_held and _is_stream_lost_error(exc):
@@ -555,6 +612,29 @@ class LibsqlConnectionProxy:
     def rollback(self) -> None:
         if self._closed:
             return
+        if self._nested_tx:
+            try:
+                if self._savepoint_name and self._mgr._conn is not None:
+                    with self._op_lock_ctx():
+                        self._mgr._conn.execute(f"ROLLBACK TO SAVEPOINT {self._savepoint_name}")
+                        self._mgr._conn.execute(f"RELEASE SAVEPOINT {self._savepoint_name}")
+            finally:
+                self._mgr._tx_depth = max(self._mgr_tx_depth() - 1, 0)
+                self._in_transaction = False
+                self._nested_tx = False
+                self._savepoint_name = None
+                self._tx_begin_sql = None
+                self._tx_clean = False
+                self._wrote = False
+                self._release_tx_lock()
+            return
+
+        if self._mgr_tx_depth() > 0 and not self._in_transaction:
+            # Inner non-transaction proxy on the same thread: do NOT rollback the outer active transaction.
+            self._wrote = False
+            self._release_tx_lock()
+            return
+
         rollback_err: Exception | None = None
         try:
             with self._op_lock_ctx():
@@ -568,6 +648,8 @@ class LibsqlConnectionProxy:
             self._tx_begin_sql = None
             self._tx_clean = False
             self._wrote = False
+            self._mgr._tx_depth = 0
+            self._mgr._tx_owner_thread = None
             self._release_tx_lock()
 
         if rollback_err is not None:

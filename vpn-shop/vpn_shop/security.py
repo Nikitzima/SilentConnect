@@ -258,31 +258,44 @@ def _derive_fernet_key(purpose: str = "awg_slot_key_v1") -> bytes:
 
 
 def encrypt_wg_secret(plaintext: str | None) -> str:
-    """Encrypts a WireGuard key at rest using Fernet (AES-128-CBC + HMAC-SHA256)."""
+    """Encrypts a WireGuard key at rest using Fernet (AES-128-CBC + HMAC-SHA256).
+
+    Fails closed (raises RuntimeError) if cryptography is unavailable or encryption fails,
+    preventing silent plaintext persistence in the database.
+    """
     val = (plaintext or "").strip()
     if not val or val.startswith(ENC_PREFIX):
         return val
     try:
         from cryptography.fernet import Fernet
-        f = Fernet(_derive_fernet_key())
-        token = f.encrypt(val.encode("utf-8")).decode("ascii")
-        return f"{ENC_PREFIX}{token}"
-    except Exception:
-        return val
+    except ImportError as exc:
+        raise RuntimeError(
+            "cryptography package is required for encrypt_wg_secret(); refusing fail-open plaintext storage"
+        ) from exc
+    f = Fernet(_derive_fernet_key())
+    token = f.encrypt(val.encode("utf-8")).decode("ascii")
+    return f"{ENC_PREFIX}{token}"
 
 
 def decrypt_wg_secret(stored: str | None) -> str:
-    """Decrypts a WireGuard key stored with encrypt_wg_secret (backwards-compatible with plaintext)."""
+    """Decrypts a WireGuard key stored with encrypt_wg_secret (backwards-compatible with plaintext).
+
+    Fails closed (raises ValueError) if an ``enc:v1:`` ciphertext cannot be decrypted,
+    preventing raw ciphertext from leaking into client configs.
+    """
     val = (stored or "").strip()
     if not val or not val.startswith(ENC_PREFIX):
         return val
     token = val[len(ENC_PREFIX):]
     try:
         from cryptography.fernet import Fernet
+    except ImportError as exc:
+        raise RuntimeError("cryptography package is required for decrypt_wg_secret()") from exc
+    try:
         f = Fernet(_derive_fernet_key())
         return f.decrypt(token.encode("ascii")).decode("utf-8")
-    except Exception:
-        return val
+    except Exception as exc:
+        raise ValueError("Failed to decrypt WireGuard secret (check SERVER_PEPPER)") from exc
 
 
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}$")

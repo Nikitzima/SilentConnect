@@ -19,8 +19,13 @@ ALLOWED_BRIDGE_ACTIONS = {
 }
 
 
-def _is_approved_email_url(url_str: str, approved_hosts: set[str] | None = None) -> bool:
-    """Validate that redirect/email URL only points to approved domains (*.example.com, public host) or https://t.me/ (SC-24).  # PLACEHOLDER"""
+def _is_approved_email_url(
+    url_str: str,
+    approved_hosts: set[str] | None = None,
+    *,
+    approved_bot_username: str | None = None,
+) -> bool:
+    """Validate that redirect/email URL only points to explicitly approved hosts or the configured Telegram bot."""
     if not url_str or not url_str.strip():
         return True
     try:
@@ -36,17 +41,22 @@ def _is_approved_email_url(url_str: str, approved_hosts: set[str] | None = None)
     if not hostname:
         return False
 
-    # Telegram links must be https://t.me/
+    # Telegram links must be https://t.me/<configured_bot> when bot username is configured
     if hostname == "t.me" or hostname.endswith(".t.me"):
-        return scheme == "https"
-
-    # Approved domains: *.example.com or example.com  # PLACEHOLDER
-    if hostname == "example.com" or hostname.endswith(".example.com"):  # PLACEHOLDER
+        if scheme != "https":
+            return False
+        if approved_bot_username:
+            expected = approved_bot_username.strip().lstrip("@").lower()
+            path_seg = (parsed.path or "").strip("/").split("/", 1)[0].lower()
+            return bool(expected) and path_seg == expected
         return True
 
     # Host from public settings (e.g. custom domain or node host)
-    if approved_hosts and hostname in approved_hosts:
-        return True
+    if approved_hosts:
+        for h in approved_hosts:
+            clean = (h or "").lower().strip()
+            if clean and (hostname == clean or hostname.endswith("." + clean)):
+                return True
 
     return False
 
@@ -364,17 +374,23 @@ def verify_and_dispatch_bridge(
                     except Exception:
                         pass
 
+        bot_username = getattr(provisioner.settings, "bot_username", None) if getattr(provisioner, "settings", None) else None
         for url_name, url_val in (
             ("setup_url", setup_url),
             ("json_url", json_url),
             ("cabinet_url", cabinet_url),
             ("bind_tg_url", bind_tg_url),
         ):
-            if url_val and not _is_approved_email_url(url_val, approved_hosts):
+            if url_val and not _is_approved_email_url(
+                url_val, approved_hosts, approved_bot_username=bot_username
+            ):
                 return 400, {"ok": False, "error": f"invalid_or_unapproved_url:{url_name}"}
 
         try:
             from . import mailer
+        except ImportError:
+            return 501, {"ok": False, "error": "mailer_module_unavailable"}
+        try:
             mailer.send_subscription_email_async(
                 provisioner.settings,
                 customer_email=customer_email,

@@ -1,7 +1,7 @@
 # SilentConnect: High-Availability Multi-Node VPN & Subscription Mesh
 
 [![Security Audit](https://img.shields.io/badge/Security_Audit-Zero_Leaks_Verified-10b981.svg?style=flat-square)](#automated-security--zero-leak-verification)
-[![Test Suite](https://img.shields.io/badge/Tests-134_Passed-10b981.svg?style=flat-square)](#automated-security--zero-leak-verification)
+[![Test Suite](https://img.shields.io/badge/Tests-140_Passed-10b981.svg?style=flat-square)](#automated-security--zero-leak-verification)
 [![Topology](https://img.shields.io/badge/Topology-Active--Active_Mesh_%7C_Turso_libSQL-0ea5e9.svg?style=flat-square)](#architecture-overview)
 [![Cloudflare](https://img.shields.io/badge/Cloudflare-DNS--Only_%E2%9A%AA-slate.svg?style=flat-square)](#ingress-and-dns-routing-architecture)
 [![Python Version](https://img.shields.io/badge/Python-3.11+-3b82f6.svg?style=flat-square)](https://www.python.org/)

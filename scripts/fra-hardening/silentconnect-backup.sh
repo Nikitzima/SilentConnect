@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 BACKUP_DIR="/var/backups/vpn-cluster"
 TS=$(date +%Y%m%d_%H%M%S)

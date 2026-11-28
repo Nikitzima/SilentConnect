@@ -74,3 +74,5 @@ android-app/app/src/main/jniLibs/**/*.so
 android-app/app/build/
 android-app/.gradle/
 android-app/build/
+tg-serverless/.tgcloud/credentials
+tg-serverless/tgcloud.env

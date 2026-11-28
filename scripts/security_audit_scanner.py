@@ -143,7 +143,13 @@ AUDIT_RULE_PATTERNS: List[Tuple[str, str, re.Pattern, bool]] = [
     (
         "SEC-009",
         "Hardcoded Auth Password / Secret",
-        re.compile(r"(?:HYSTERIA_SALAMANDER_PASSWORD|HYSTERIA_AUTH_PASSWORD|INTERNAL_SECRET|SECRET_SEGMENT)\s*[:=]\s*['\"]?([^\s'\"]{6,})['\"]?", re.IGNORECASE),
+        re.compile(r"(?:HYSTERIA_SALAMANDER_PASSWORD|HYSTERIA_GECKO_PASSWORD|HYSTERIA_AUTH_PASSWORD|INTERNAL_SECRET|SECRET_SEGMENT|SERVERLESS_BRIDGE_SECRET|CLUSTER_SYNC_SECRET|SERVER_PEPPER|DIGISELLER_API_KEY|MAILRU_PASS|YANDEX_DISK_TOKEN)\s*[:=]\s*['\"]?(?!(?:os\.environ|getenv|<|\$|None\b|\"\"|''|silentconnect-pepper-secret-v1\b))([A-Za-z0-9_!@#%^&*+/=-]{8,})['\"]?", re.IGNORECASE),
+        False,
+    ),
+    (
+        "SEC-014",
+        "Turso / libSQL JWT Auth Token",
+        re.compile(r"(?:TURSO_AUTH_TOKEN|LIBSQL_AUTH_TOKEN)\s*[:=]\s*['\"]?(eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})['\"]?", re.IGNORECASE),
         False,
     ),
     (

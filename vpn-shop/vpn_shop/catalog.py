@@ -19,16 +19,40 @@ class Offer:
     beta: bool = False
 
 
+ALLOWED_DEVICE_LIMITS: tuple[int, ...] = (3, 6, 9)
+ALLOWED_DURATION_DAYS: tuple[int, ...] = (30, 90, 180, 360, 365)
+
+
 def quote_price(
     device_limit: int = 3,
     duration_days: int = 30,
     settings: Settings | None = None,
+    *,
+    allow_custom_promo: bool = False,
 ) -> int:
     """Authoritative pricing calculator for SilentConnect subscriptions and renewals.
 
     Applies tier base pricing, multi-month discounts (-10% for 3mo, -20% for 6mo, -30% for 12mo),
     and psychological 9-ending rounding (e.g. 540 -> 539).
+    Strictly validates device_limit and duration_days against allowlists unless allow_custom_promo=True
+    (reserved strictly for admin promo wizard and DB-stored fixed promo redemption).
     """
+    if isinstance(device_limit, bool) or not isinstance(device_limit, int):
+        raise ValueError(f"Unsupported device_limit: {device_limit!r}; allowed: {ALLOWED_DEVICE_LIMITS}")
+    if isinstance(duration_days, bool) or not isinstance(duration_days, int):
+        raise ValueError(f"Unsupported duration_days: {duration_days!r}; allowed: {ALLOWED_DURATION_DAYS}")
+
+    if allow_custom_promo:
+        if device_limit != 0 and device_limit not in ALLOWED_DEVICE_LIMITS:
+            raise ValueError(f"Unsupported promo device_limit: {device_limit!r}")
+        if duration_days <= 0:
+            raise ValueError(f"Unsupported promo duration_days: {duration_days!r}")
+    else:
+        if device_limit not in ALLOWED_DEVICE_LIMITS:
+            raise ValueError(f"Unsupported device_limit: {device_limit!r}; allowed: {ALLOWED_DEVICE_LIMITS}")
+        if duration_days not in ALLOWED_DURATION_DAYS:
+            raise ValueError(f"Unsupported duration_days: {duration_days!r}; allowed: {ALLOWED_DURATION_DAYS}")
+
     if settings is not None:
         device_prices = {
             3: settings.monthly_price_3_devices_rub,
@@ -42,8 +66,8 @@ def quote_price(
             9: int(os.environ.get("MONTHLY_PRICE_9_DEVICES_RUB", 235)),
         }
 
-    monthly_price = device_prices.get(device_limit, device_prices.get(3, 149))
-    months = max(duration_days // 30, 1)
+    monthly_price = device_prices[9] if (allow_custom_promo and device_limit == 0) else device_prices[device_limit]
+    months = max(duration_days // 30, 1) if allow_custom_promo else (duration_days // 30)
 
     discount = 0
     if duration_days >= 360:
@@ -55,7 +79,7 @@ def quote_price(
 
     raw_price = (monthly_price * months * (100 - discount)) // 100
     if raw_price <= 0:
-        return 0
+        raise ValueError(f"Computed non-positive price for device_limit={device_limit}, duration_days={duration_days}")
     return max(((raw_price + 5) // 10) * 10 - 1, 9)
 
 
